@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-label="aish architecture: the shell runs in an Ubuntu VM, the AI model runs in Ollama on the macOS host">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#E8692F"/>
+    </marker>
+  </defs>
+  <g font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <rect width="900" height="430" rx="16" fill="#F5F3EE"/>
+
+    <rect x="30" y="30" width="520" height="370" rx="12" fill="#EAE6DD"/>
+    <text x="50" y="62" font-size="14" font-weight="700" letter-spacing="1" fill="#B8501F">UBUNTU VM (UTM) · aish, written in C</text>
+
+    <rect x="50" y="85" width="210" height="105" rx="10" fill="#FBFAF7" stroke="#D6D1C6"/>
+    <text x="70" y="122" font-size="18" font-weight="700" fill="#15181F">Parser</text>
+    <text x="70" y="148" font-size="13" fill="#4A5160">Tokens, pipes, redirects,</text>
+    <text x="70" y="166" font-size="13" fill="#4A5160">*, ~ and $VAR expansion</text>
+
+    <rect x="310" y="85" width="210" height="105" rx="10" fill="#FBFAF7" stroke="#D6D1C6"/>
+    <text x="330" y="122" font-size="18" font-weight="700" fill="#15181F">AI module</text>
+    <text x="330" y="148" font-size="13" fill="#4A5160">libcurl HTTP client,</text>
+    <text x="330" y="166" font-size="13" fill="#4A5160">cleans the reply</text>
+
+    <rect x="50" y="240" width="210" height="105" rx="10" fill="#FCE9DE" stroke="#E8692F" stroke-width="2"/>
+    <text x="70" y="277" font-size="18" font-weight="700" fill="#15181F">Executor</text>
+    <text x="70" y="303" font-size="13" fill="#4A5160">fork, execvp, pipe,</text>
+    <text x="70" y="321" font-size="13" fill="#4A5160">dup2, waitpid, signals</text>
+
+    <rect x="310" y="240" width="210" height="105" rx="10" fill="#FBFAF7" stroke="#D6D1C6"/>
+    <text x="330" y="277" font-size="18" font-weight="700" fill="#15181F">Safety check</text>
+    <text x="330" y="303" font-size="13" fill="#4A5160">Blocklist, then</text>
+    <text x="330" y="321" font-size="13" fill="#4A5160">Run it? [y/N]</text>
+
+    <rect x="50" y="360" width="470" height="28" rx="6" fill="#DFD9CD"/>
+    <text x="64" y="379" font-size="12" fill="#3A404C">aish-gui (optional): GTK window that runs aish in a VTE terminal</text>
+
+    <rect x="590" y="30" width="280" height="370" rx="12" fill="#15181F"/>
+    <text x="610" y="62" font-size="14" font-weight="700" letter-spacing="1" fill="#F08A55">macOS HOST</text>
+    <rect x="610" y="85" width="240" height="260" rx="10" fill="#232833"/>
+    <text x="630" y="124" font-size="20" font-weight="700" fill="#F5F3EE">Ollama</text>
+    <text x="630" y="154" font-size="14" fill="#BFC6D2">Qwen2.5-Coder 0.5B</text>
+    <text x="630" y="178" font-size="14" fill="#BFC6D2">Port 11434</text>
+    <text x="630" y="202" font-size="14" fill="#BFC6D2">About 0.6 to 1 GB RAM</text>
+    <text x="630" y="226" font-size="14" fill="#BFC6D2">Runs offline</text>
+
+    <g stroke="#E8692F" stroke-width="2" fill="none">
+      <path d="M260 137H306" marker-end="url(#a)"/>
+      <path d="M155 190V236" marker-end="url(#a)"/>
+      <path d="M520 128H606" marker-end="url(#a)"/>
+      <path d="M610 292H524" marker-end="url(#a)"/>
+      <path d="M310 292H264" marker-end="url(#a)"/>
+    </g>
+    <text x="283" y="128" font-size="12" text-anchor="middle" fill="#4A5160">ai:</text>
+    <text x="164" y="219" font-size="12" fill="#4A5160">typed command</text>
+    <text x="570" y="118" font-size="12" text-anchor="middle" fill="#4A5160">HTTP</text>
+    <text x="570" y="312" font-size="12" text-anchor="middle" fill="#4A5160">reply</text>
+    <text x="285" y="283" font-size="12" text-anchor="middle" fill="#4A5160">y</text>
+  </g>
+</svg>

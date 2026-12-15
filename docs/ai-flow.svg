@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240" role="img" aria-label="AI mode flow: request, model, clean, blocklist, confirm, fork and exec; blocked or cancelled commands never run">
+  <defs>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#E8692F"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8C94A3"/>
+    </marker>
+  </defs>
+  <g font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" text-anchor="middle">
+    <rect width="900" height="240" rx="16" fill="#F5F3EE"/>
+
+    <g fill="#FBFAF7" stroke="#D6D1C6">
+      <rect x="15" y="30" width="120" height="70" rx="10"/>
+      <rect x="165" y="30" width="120" height="70" rx="10"/>
+      <rect x="315" y="30" width="120" height="70" rx="10"/>
+      <rect x="465" y="30" width="120" height="70" rx="10"/>
+      <rect x="615" y="30" width="120" height="70" rx="10"/>
+    </g>
+    <rect x="765" y="30" width="120" height="70" rx="10" fill="#FCE9DE" stroke="#E8692F" stroke-width="2"/>
+
+    <text x="75" y="61" font-size="15" font-weight="700" fill="#15181F">ai: request</text>
+    <text x="75" y="81" font-size="12" fill="#4A5160">you type it</text>
+    <text x="225" y="61" font-size="15" font-weight="700" fill="#15181F">Ollama</text>
+    <text x="225" y="81" font-size="12" fill="#4A5160">picks a command</text>
+    <text x="375" y="61" font-size="15" font-weight="700" fill="#15181F">Clean</text>
+    <text x="375" y="81" font-size="12" fill="#4A5160">one line only</text>
+    <text x="525" y="61" font-size="15" font-weight="700" fill="#15181F">Blocklist</text>
+    <text x="525" y="81" font-size="12" fill="#4A5160">dangerous?</text>
+    <text x="675" y="61" font-size="15" font-weight="700" fill="#15181F">Confirm</text>
+    <text x="675" y="81" font-size="12" fill="#4A5160">Run it? [y/N]</text>
+    <text x="825" y="61" font-size="15" font-weight="700" fill="#15181F">fork + exec</text>
+    <text x="825" y="81" font-size="12" fill="#4A5160">same as typed</text>
+
+    <g stroke="#E8692F" stroke-width="2" fill="none">
+      <path d="M135 65H161" marker-end="url(#b)"/>
+      <path d="M285 65H311" marker-end="url(#b)"/>
+      <path d="M435 65H461" marker-end="url(#b)"/>
+      <path d="M585 65H611" marker-end="url(#b)"/>
+      <path d="M735 65H761" marker-end="url(#b)"/>
+    </g>
+    <text x="748" y="56" font-size="12" fill="#4A5160">y</text>
+
+    <g fill="#EAE6DD">
+      <rect x="465" y="160" width="120" height="56" rx="10"/>
+      <rect x="615" y="160" width="120" height="56" rx="10"/>
+    </g>
+    <text x="525" y="185" font-size="14" font-weight="700" fill="#15181F">Blocked</text>
+    <text x="525" y="203" font-size="12" fill="#4A5160">never runs</text>
+    <text x="675" y="185" font-size="14" font-weight="700" fill="#15181F">Cancelled</text>
+    <text x="675" y="203" font-size="12" fill="#4A5160">nothing runs</text>
+
+    <g stroke="#8C94A3" stroke-width="2" fill="none">
+      <path d="M525 100V156" marker-end="url(#g)"/>
+      <path d="M675 100V156" marker-end="url(#g)"/>
+    </g>
+    <text x="540" y="134" font-size="12" text-anchor="start" fill="#4A5160">match</text>
+    <text x="690" y="134" font-size="12" text-anchor="start" fill="#4A5160">n</text>
+  </g>
+</svg>
