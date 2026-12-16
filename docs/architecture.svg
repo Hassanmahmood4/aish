@@ -37,9 +37,9 @@
     <text x="610" y="62" font-size="14" font-weight="700" letter-spacing="1" fill="#F08A55">macOS HOST</text>
     <rect x="610" y="85" width="240" height="260" rx="10" fill="#232833"/>
     <text x="630" y="124" font-size="20" font-weight="700" fill="#F5F3EE">Ollama</text>
-    <text x="630" y="154" font-size="14" fill="#BFC6D2">Qwen2.5-Coder 0.5B</text>
+    <text x="630" y="154" font-size="14" fill="#BFC6D2">Qwen2.5-Coder 3B</text>
     <text x="630" y="178" font-size="14" fill="#BFC6D2">Port 11434</text>
-    <text x="630" y="202" font-size="14" fill="#BFC6D2">About 0.6 to 1 GB RAM</text>
+    <text x="630" y="202" font-size="14" fill="#BFC6D2">About 2.5 to 3 GB RAM</text>
     <text x="630" y="226" font-size="14" fill="#BFC6D2">Runs offline</text>
 
     <g stroke="#E8692F" stroke-width="2" fill="none">

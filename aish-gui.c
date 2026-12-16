@@ -8,6 +8,9 @@
  *   - the processes aish has started, with their state (running, stopped)
  *   - an "Ask the AI" box that sends "ai: <request>" to the shell
  *   - buttons for common commands and for Ctrl+C / Ctrl+Z
+ *   - copy and paste: Ctrl+Shift+C / Ctrl+Shift+V, the Mac Command key
+ *     (Cmd+C / Cmd+V inside a UTM virtual machine), a right-click menu
+ *     and Copy / Paste buttons
  *
  * Install once: sudo apt install libgtk-3-dev libvte-2.91-dev
  * Build: gcc -Wall -Wextra -o aish-gui aish-gui.c $(pkg-config --cflags --libs gtk+-3.0 vte-2.91)
@@ -208,6 +211,79 @@ static void send_to_shell(const char *text)
     gtk_widget_grab_focus(terminal);
 }
 
+/* ---------- copy and paste ---------- */
+
+static void copy_selection(void)
+{
+    if (vte_terminal_get_has_selection(VTE_TERMINAL(terminal)))
+        vte_terminal_copy_clipboard_format(VTE_TERMINAL(terminal), VTE_FORMAT_TEXT);
+    gtk_widget_grab_focus(terminal);
+}
+
+static void paste_clipboard(void)
+{
+    vte_terminal_paste_clipboard(VTE_TERMINAL(terminal));
+    gtk_widget_grab_focus(terminal);
+}
+
+static void select_everything(void)
+{
+    vte_terminal_select_all(VTE_TERMINAL(terminal));
+    gtk_widget_grab_focus(terminal);
+}
+
+/* Plain Ctrl+C must still reach the shell as "stop the command", so copy
+ * and paste use Ctrl+Shift+C / V as Linux terminals do, or the Command
+ * key, which a Mac keyboard sends into the virtual machine as Super. */
+static gboolean on_terminal_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    (void)widget;
+    (void)data;
+    guint mods = event->state & gtk_accelerator_get_default_mod_mask();
+    guint key = gdk_keyval_to_lower(event->keyval);
+
+    gboolean ctrl_shift = mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+    gboolean command = (mods & (GDK_SUPER_MASK | GDK_META_MASK)) && !(mods & GDK_CONTROL_MASK);
+    if (!ctrl_shift && !command)
+        return FALSE;
+
+    if (key == GDK_KEY_c) { copy_selection();    return TRUE; }
+    if (key == GDK_KEY_v) { paste_clipboard();   return TRUE; }
+    if (key == GDK_KEY_a) { select_everything(); return TRUE; }
+    return FALSE;
+}
+
+static void on_menu_copy(GtkMenuItem *item, gpointer data)  { (void)item; (void)data; copy_selection(); }
+static void on_menu_paste(GtkMenuItem *item, gpointer data) { (void)item; (void)data; paste_clipboard(); }
+static void on_menu_all(GtkMenuItem *item, gpointer data)   { (void)item; (void)data; select_everything(); }
+
+/* Right-click menu with Copy, Paste and Select all. */
+static gboolean on_terminal_click(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    (void)widget;
+    (void)data;
+    if (event->type != GDK_BUTTON_PRESS || event->button != 3)
+        return FALSE;
+
+    GtkWidget *menu = gtk_menu_new();
+    GtkWidget *copy = gtk_menu_item_new_with_label("Copy");
+    GtkWidget *paste = gtk_menu_item_new_with_label("Paste");
+    GtkWidget *all = gtk_menu_item_new_with_label("Select all");
+    gtk_widget_set_sensitive(copy, vte_terminal_get_has_selection(VTE_TERMINAL(terminal)));
+    g_signal_connect(copy, "activate", G_CALLBACK(on_menu_copy), NULL);
+    g_signal_connect(paste, "activate", G_CALLBACK(on_menu_paste), NULL);
+    g_signal_connect(all, "activate", G_CALLBACK(on_menu_all), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), paste);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), all);
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
+    return TRUE;
+}
+
+static void on_copy_button(GtkButton *button, gpointer data)  { (void)button; (void)data; copy_selection(); }
+static void on_paste_button(GtkButton *button, gpointer data) { (void)button; (void)data; paste_clipboard(); }
+
 static void on_command_button(GtkButton *button, gpointer data)
 {
     (void)button;
@@ -356,6 +432,8 @@ int main(int argc, char **argv)
     gtk_widget_set_hexpand(terminal, TRUE);
     gtk_widget_set_vexpand(terminal, TRUE);
     g_signal_connect(terminal, "child-exited", G_CALLBACK(on_child_exited), NULL);
+    g_signal_connect(terminal, "key-press-event", G_CALLBACK(on_terminal_key), NULL);
+    g_signal_connect(terminal, "button-press-event", G_CALLBACK(on_terminal_click), NULL);
 
     GtkWidget *scrollbar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL,
         gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(terminal)));
@@ -422,6 +500,13 @@ int main(int argc, char **argv)
     add_button(toolbar, "fg", "fg\r");
     add_button(toolbar, "bg", "bg\r");
     add_button(toolbar, "Clear", "clear\r");
+
+    GtkWidget *paste_btn = gtk_button_new_with_label("Paste");
+    g_signal_connect(paste_btn, "clicked", G_CALLBACK(on_paste_button), NULL);
+    gtk_box_pack_end(GTK_BOX(toolbar), paste_btn, FALSE, FALSE, 0);
+    GtkWidget *copy_btn = gtk_button_new_with_label("Copy");
+    g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_copy_button), NULL);
+    gtk_box_pack_end(GTK_BOX(toolbar), copy_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), toolbar, FALSE, FALSE, 0);
 
     gtk_container_add(GTK_CONTAINER(window), root);

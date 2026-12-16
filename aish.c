@@ -49,6 +49,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -70,6 +71,8 @@ static struct termios shell_tmodes;    /* terminal settings to restore */
 
 static volatile sig_atomic_t got_sigint  = 0;
 static volatile sig_atomic_t got_sigchld = 0;
+
+static int list_interrupted = 0;   /* Ctrl+C stops the rest of a && ; list */
 
 /* ---------- history ---------- */
 
@@ -207,10 +210,12 @@ static void reap_jobs(void)
 }
 
 /* Blocks until every process in the job has finished or the job stops. */
-static void wait_for_job(Job *j, int *interrupted)
+static void wait_for_job(Job *j, int *interrupted, int *last_status)
 {
     int status;
     pid_t pid;
+
+    *last_status = 0;
 
     while (j->ndone < j->nprocs) {
         pid = waitpid(-j->pgid, &status, WUNTRACED);
@@ -230,6 +235,8 @@ static void wait_for_job(Job *j, int *interrupted)
         }
 
         j->ndone++;
+        if (pid == j->pids[j->nprocs - 1])
+            *last_status = status;   /* a pipeline's status is its last command's */
         if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
             *interrupted = 1;
     }
@@ -238,16 +245,16 @@ static void wait_for_job(Job *j, int *interrupted)
 /* Gives the terminal to a job, waits for it, then takes the terminal back.
  * is_new: the job is not in the table yet (it was just started).
  * cont:   send SIGCONT first (used by fg on a stopped job). */
-static void run_foreground(Job *j, int is_new, int cont)
+static int run_foreground(Job *j, int is_new, int cont)
 {
-    int interrupted = 0;
+    int interrupted = 0, last = 0;
 
     if (shell_interactive)
         tcsetpgrp(STDIN_FILENO, j->pgid);
     if (cont)
         kill(-j->pgid, SIGCONT);
 
-    wait_for_job(j, &interrupted);
+    wait_for_job(j, &interrupted, &last);
 
     if (shell_interactive) {
         tcsetpgrp(STDIN_FILENO, shell_pgid);
@@ -259,18 +266,28 @@ static void run_foreground(Job *j, int is_new, int cont)
         if (saved == NULL) {
             fprintf(stderr, "\naish: job table full, killing job\n");
             kill(-j->pgid, SIGKILL);
-            return;
+            return 1;
         }
         saved->seq = ++job_seq;
         saved->changed = 0;
         printf("\n[%d]+  Stopped     %s\n", saved->id, saved->cmd);
-        return;
+        return 128 + SIGTSTP;
     }
 
-    if (interrupted)
+    if (interrupted) {
         printf("\n");     /* the terminal showed ^C; start the prompt on a new line */
+        list_interrupted = 1;
+    }
     if (!is_new)
         j->used = 0;      /* a job resumed with fg has now finished */
+
+    /* exit status as a shell reports it: the program's exit code,
+     * or 128 + the signal number if a signal ended it */
+    if (WIFEXITED(last))
+        return WEXITSTATUS(last);
+    if (WIFSIGNALED(last))
+        return 128 + WTERMSIG(last);
+    return 0;
 }
 
 /* ---------- prompt ---------- */
@@ -305,11 +322,20 @@ static char OP_APPEND[] = ">>";
 static char OP_BG[]     = "&";
 static char OP_ERR[]    = "2>";
 static char OP_ERR2OUT[] = "2>&1";
+static char OP_AND[]    = "&&";
+static char OP_OR[]     = "||";
+static char OP_SEMI[]   = ";";
+
+/* Operators that separate the commands of a list: a && b || c ; d & */
+static int is_list_op(const char *t)
+{
+    return t == OP_AND || t == OP_OR || t == OP_SEMI || t == OP_BG;
+}
 
 static int is_operator(const char *t)
 {
-    return t == OP_PIPE || t == OP_IN || t == OP_OUT ||
-           t == OP_APPEND || t == OP_BG || t == OP_ERR || t == OP_ERR2OUT;
+    return t == OP_PIPE || t == OP_IN || t == OP_OUT || t == OP_APPEND ||
+           t == OP_ERR || t == OP_ERR2OUT || is_list_op(t);
 }
 
 /* Storage for the text of normal tokens. The last MAX_TOKENS bytes are
@@ -372,6 +398,9 @@ static int tokenize(const char *line, char **tokens)
             continue;
         }
 
+        if (p[0] == '&' && p[1] == '&') { tokens[n++] = OP_AND; p += 2; continue; }
+        if (p[0] == '|' && p[1] == '|') { tokens[n++] = OP_OR;  p += 2; continue; }
+        if (*p == ';') { tokens[n++] = OP_SEMI; p++; continue; }
         if (*p == '|') { tokens[n++] = OP_PIPE; p++; continue; }
         if (*p == '<') { tokens[n++] = OP_IN;   p++; continue; }
         if (*p == '&') { tokens[n++] = OP_BG;   p++; continue; }
@@ -383,7 +412,7 @@ static int tokenize(const char *line, char **tokens)
 
         /* a normal word, possibly with quoted parts */
         tokens[n] = out;
-        while (*p && !strchr(" \t\r\n|<>&", *p)) {
+        while (*p && !strchr(" \t\r\n|<>&;", *p)) {
             if (*p == '\'') {
                 /* single quotes: everything literal */
                 token_quoted[n] = 1;
@@ -484,15 +513,14 @@ static char *expand_path(char *word, int quoted)
     return word;
 }
 
-/* Turns tokens into a list of commands separated by pipes.
- * Sets *background when the line ends with &.
+/* Turns the tokens of one pipeline into commands separated by pipes.
+ * quoted[i] says whether tokens[i] had quotes (quoted words are not expanded).
  * Returns the number of commands, or -1 on a syntax error. */
-static int parse_pipeline(char **tokens, int ntok, Command *cmds, int *background)
+static int parse_pipeline(char **tokens, const int *quoted, int ntok, Command *cmds)
 {
     int ncmd = 0;
     Command *c = &cmds[0];
     memset(c, 0, sizeof(*c));
-    *background = 0;
 
     for (int i = 0; i < ntok; i++) {
         char *t = tokens[i];
@@ -509,12 +537,9 @@ static int parse_pipeline(char **tokens, int ntok, Command *cmds, int *backgroun
             }
             c = &cmds[ncmd];
             memset(c, 0, sizeof(*c));
-        } else if (t == OP_BG) {
-            if (i != ntok - 1) {
-                fprintf(stderr, "aish: syntax error: '&' must end the command\n");
-                return -1;
-            }
-            *background = 1;
+        } else if (is_list_op(t)) {
+            fprintf(stderr, "aish: syntax error near '%s'\n", t);
+            return -1;
         } else if (t == OP_ERR2OUT) {
             c->err_to_out = 1;
         } else if (t == OP_IN || t == OP_OUT || t == OP_APPEND || t == OP_ERR) {
@@ -523,7 +548,7 @@ static int parse_pipeline(char **tokens, int ntok, Command *cmds, int *backgroun
                 return -1;
             }
             i++;
-            char *file = expand_path(tokens[i], token_quoted[i]);
+            char *file = expand_path(tokens[i], quoted[i]);
             if (t == OP_IN) {
                 c->in_file = file;
             } else if (t == OP_ERR) {
@@ -533,7 +558,7 @@ static int parse_pipeline(char **tokens, int ntok, Command *cmds, int *backgroun
                 c->append = (t == OP_APPEND);
             }
         } else {
-            add_word(c, t, token_quoted[i]);
+            add_word(c, t, quoted[i]);
         }
     }
 
@@ -734,16 +759,20 @@ static void builtin_sysinfo(void)
 
 /* ---------- built-ins ---------- */
 
-static void builtin_cd(char **argv)
+/* Returns 0 on success and 1 on failure, like a program's exit status. */
+static int builtin_cd(char **argv)
 {
     const char *dir = argv[1] ? argv[1] : getenv("HOME");
 
     if (dir == NULL) {
         fprintf(stderr, "aish: cd: HOME not set\n");
-        return;
+        return 1;
     }
-    if (chdir(dir) != 0)
+    if (chdir(dir) != 0) {
         fprintf(stderr, "aish: cd: %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
+    return 0;
 }
 
 static void builtin_help(void)
@@ -766,12 +795,15 @@ static void builtin_help(void)
     printf("  cmd &        run cmd in the background\n");
     printf("  cmd 2> file  write errors to file\n");
     printf("  cmd 2>&1     send errors to the same place as output\n");
+    printf("  a && b       run b only if a succeeded\n");
+    printf("  a || b       run b only if a failed\n");
+    printf("  a ; b        run a, then b\n");
     printf("  *.c  ~  $HOME  wildcards, home folder and variables are expanded\n");
     printf("AI mode:\n");
     printf("  ai: <request>  ask the AI for a command, e.g.  ai: show free disk space\n");
     printf("                 the command is shown first and runs only if you type y\n");
     printf("  AISH_HOST      Ollama address (default %s)\n", "http://192.168.64.1:11434");
-    printf("  AISH_MODEL     model name (default %s)\n", "qwen2.5-coder:0.5b");
+    printf("  AISH_MODEL     model name (default %s)\n", "qwen2.5-coder:3b");
     printf("Keys:\n");
     printf("  Ctrl+C       stop the running command\n");
     printf("  Ctrl+Z       pause the running command (resume with fg or bg)\n");
@@ -790,35 +822,36 @@ static void builtin_jobs(void)
     }
 }
 
-static void builtin_fg(char **argv)
+static int builtin_fg(char **argv)
 {
     Job *j = job_from_arg(argv[1]);
     if (j == NULL) {
         fprintf(stderr, "aish: fg: no such job\n");
-        return;
+        return 1;
     }
     printf("%s\n", j->cmd);
     fflush(stdout);
     j->state = JOB_RUNNING;
     j->changed = 0;
-    run_foreground(j, 0, 1);
+    return run_foreground(j, 0, 1);
 }
 
-static void builtin_bg(char **argv)
+static int builtin_bg(char **argv)
 {
     Job *j = job_from_arg(argv[1]);
     if (j == NULL) {
         fprintf(stderr, "aish: bg: no such job\n");
-        return;
+        return 1;
     }
     if (j->state == JOB_RUNNING) {
         fprintf(stderr, "aish: bg: job %d is already running\n", j->id);
-        return;
+        return 1;
     }
     j->state = JOB_RUNNING;
     j->changed = 0;
     kill(-j->pgid, SIGCONT);
     printf("[%d]+  %s &\n", j->id, j->cmd);
+    return 0;
 }
 
 static void shell_exit(int code)
@@ -836,8 +869,8 @@ static void shell_exit(int code)
 }
 
 /* Built-ins that change the shell itself run in the shell process.
- * Returns 1 if handled. */
-static int run_parent_builtin(char **argv)
+ * Returns 1 if handled, and puts the built-in's exit status in *status. */
+static int run_parent_builtin(char **argv, int *status)
 {
     static int exit_warned = 0;
 
@@ -849,16 +882,17 @@ static int run_parent_builtin(char **argv)
         if (stopped && !exit_warned) {
             fprintf(stderr, "aish: there are stopped jobs (type exit again to quit)\n");
             exit_warned = 1;
+            *status = 1;
             return 1;
         }
         shell_exit(argv[1] ? atoi(argv[1]) : 0);
     }
     exit_warned = 0;
 
-    if (strcmp(argv[0], "cd") == 0)   { builtin_cd(argv); return 1; }
-    if (strcmp(argv[0], "jobs") == 0) { reap_jobs(); builtin_jobs(); return 1; }
-    if (strcmp(argv[0], "fg") == 0)   { builtin_fg(argv); return 1; }
-    if (strcmp(argv[0], "bg") == 0)   { builtin_bg(argv); return 1; }
+    if (strcmp(argv[0], "cd") == 0)   { *status = builtin_cd(argv); return 1; }
+    if (strcmp(argv[0], "jobs") == 0) { reap_jobs(); builtin_jobs(); *status = 0; return 1; }
+    if (strcmp(argv[0], "fg") == 0)   { *status = builtin_fg(argv); return 1; }
+    if (strcmp(argv[0], "bg") == 0)   { *status = builtin_bg(argv); return 1; }
     return 0;
 }
 
@@ -994,10 +1028,11 @@ static void init_shell(void)
 
 /* ---------- executor ---------- */
 
-/* Runs one or more commands connected by pipes, as one job.
+/* Runs one or more commands connected by pipes, as one job, and returns
+ * its exit status (0 for a job started in the background).
  * All processes of the job share one process group, so Ctrl+C and
  * Ctrl+Z reach every process in the pipeline and never the shell. */
-static void run_pipeline(Command *cmds, int n, int background, const char *cmdline)
+static int run_pipeline(Command *cmds, int n, int background, const char *cmdline)
 {
     Job job;
     memset(&job, 0, sizeof(job));
@@ -1075,38 +1110,96 @@ static void run_pipeline(Command *cmds, int n, int background, const char *cmdli
         close(prev_read);
 
     if (job.nprocs == 0)
-        return;
+        return 1;
 
     if (background) {
         Job *j = job_add(&job);
         if (j == NULL) {
             fprintf(stderr, "aish: job table full\n");
-            return;
+            return 1;
         }
         printf("[%d] %d\n", j->id, (int)job.pids[job.nprocs - 1]);
-    } else {
-        run_foreground(&job, 1, 0);
+        return 0;
     }
+    return run_foreground(&job, 1, 0);
 }
 
 /* Tokenizes, parses and runs one command line. Used for typed
  * commands and for commands suggested by the AI. */
+/* Runs one part of a command list (one pipeline) and returns its exit status. */
+static int run_segment(char **tokens, const int *quoted, int ntok, int background)
+{
+    Command cmds[MAX_CMDS];
+    char text[MAX_LINE];
+    size_t len = 0;
+    int status;
+
+    /* the part's own text, shown by jobs and job messages */
+    text[0] = '\0';
+    for (int i = 0; i < ntok && len < sizeof(text) - 1; i++)
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s%s", i ? " " : "", tokens[i]);
+    if (background && len < sizeof(text) - 3)
+        strcat(text, " &");
+
+    int ncmd = parse_pipeline(tokens, quoted, ntok, cmds);
+    if (ncmd < 0)
+        return 2;   /* syntax error */
+
+    /* lone cd, exit, jobs, fg, bg must run in the shell process itself */
+    if (ncmd == 1 && run_parent_builtin(cmds[0].argv, &status))
+        return status;
+    return run_pipeline(cmds, ncmd, background, text);
+}
+
+/* Tokenizes and runs one command line, which may be a list:
+ *   a && b   b runs only if a succeeded (exit status 0)
+ *   a || b   b runs only if a failed (exit status not 0)
+ *   a ; b    b runs after a, whatever happened
+ *   a & b    a runs in the background, b starts at once
+ * Used for typed commands and for commands suggested by the AI. */
 static void execute_line(const char *line)
 {
     char *tokens[MAX_TOKENS];
-    Command cmds[MAX_CMDS];
 
     int ntok = tokenize(line, tokens);
     if (ntok == 0)
         return;
 
-    int background;
-    int ncmd = parse_pipeline(tokens, ntok, cmds, &background);
+    /* check the whole list before running any of it */
+    for (int i = 0; i < ntok; i++) {
+        if (!is_list_op(tokens[i]))
+            continue;
+        if (i == 0 || is_list_op(tokens[i - 1])) {
+            fprintf(stderr, "aish: syntax error near '%s'\n", tokens[i]);
+            return;
+        }
+        if ((tokens[i] == OP_AND || tokens[i] == OP_OR) && i == ntok - 1) {
+            fprintf(stderr, "aish: syntax error: missing command after '%s'\n", tokens[i]);
+            return;
+        }
+    }
 
-    if (ncmd > 0) {
-        /* lone cd, exit, jobs, fg, bg must run in the shell process itself */
-        if (!(ncmd == 1 && run_parent_builtin(cmds[0].argv)))
-            run_pipeline(cmds, ncmd, background, line);
+    int status = 0;
+    char *prev_op = NULL;   /* the operator before the current part */
+    int i = 0;
+    list_interrupted = 0;
+
+    while (i < ntok && !list_interrupted) {
+        int start = i;
+        while (i < ntok && !is_list_op(tokens[i]))
+            i++;
+        char *op = i < ntok ? tokens[i] : NULL;
+
+        /* && skips the part after a failure, || after a success; a skipped
+         * part leaves the status as it was, so a && b || c still works */
+        int skip = (prev_op == OP_AND && status != 0) ||
+                   (prev_op == OP_OR && status == 0);
+        if (!skip)
+            status = run_segment(tokens + start, token_quoted + start, i - start, op == OP_BG);
+
+        prev_op = op;
+        if (op != NULL)
+            i++;
     }
     free_globs();
 }
@@ -1118,14 +1211,21 @@ static void execute_line(const char *line)
  * communication between two machines. */
 
 #define AI_DEFAULT_HOST  "http://192.168.64.1:11434"
-#define AI_DEFAULT_MODEL "qwen2.5-coder:0.5b"
+#define AI_DEFAULT_MODEL "qwen2.5-coder:3b"
 
 static const char *AI_SYSTEM =
     "You translate the user's request into one Linux shell command for Ubuntu. "
     "Answer only the latest request. "
     "Reply with the command only, on one line, with no explanation and no markdown. "
-    "You may use pipes (|) and redirection (<, >, >>, 2>). "
-    "Do not use &&, ;, sudo, or subshells.";
+    "You may use pipes (|), redirection (<, >, >>, 2>), and && to run several commands in order. "
+    "When several commands use the same folder or file, write its path the same way each time. "
+    "Do not use sudo or subshells. "
+    "The last message starts with context: the current folder, the files in it and the "
+    "commands run recently. Use it to work out which file or folder words like this, it "
+    "or the file you made refer to. A name written in the request can always be used, "
+    "even if it is not in the file list. Never make up a name that appears in neither the "
+    "request nor the context. Only when the request says this, it or that, and the context "
+    "does not show what is meant, reply exactly: echo \"Please name the file or folder\"";
 
 /* Example question/answer pairs, sent as separate chat turns.
  * Small models copy this format much more reliably than a block of text. */
@@ -1135,6 +1235,9 @@ static const char *AI_EXAMPLES[][2] = {
     { "list the python files in this folder",            "ls *.py" },
     { "find files bigger than 100MB in my home folder",  "find ~ -size +100M" },
     { "show the 5 processes using the most memory",      "ps aux --sort=-%mem | head -n 6" },
+    { "is there a file or folder called photos here",   "ls -d photos" },
+    { "make a folder called notes with an empty file todo.txt in it, then list it",
+      "mkdir -p notes && touch notes/todo.txt && ls notes" },
     { NULL, NULL }
 };
 
@@ -1310,6 +1413,198 @@ static const char *ai_blocked_rule(const char *cmd)
     return NULL;
 }
 
+/* ---------- AI safety: commands that change files ---------- */
+
+/* What a suggested command would change, worked out before it runs. */
+typedef struct {
+    int  changes;         /* 1 if it deletes, moves or overwrites anything */
+    int  existing;        /* affected paths that exist now */
+    int  unknown;         /* 1 if the targets can't be listed (find -delete) */
+    int  shown;           /* lines in report */
+    char report[2048];    /* "deletes: myfolder (folder)" lines */
+    char missing[512];    /* targets that don't exist */
+} ChangeCheck;
+
+static const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int is_delete_program(const char *word)
+{
+    const char *b = base_name(word);
+    return strcmp(b, "rm") == 0 || strcmp(b, "rmdir") == 0 || strcmp(b, "unlink") == 0 ||
+           strcmp(b, "shred") == 0 || strcmp(b, "truncate") == 0;
+}
+
+/* Expands one argument the way the shell will (*, ?, ~) and records,
+ * for each path, whether it exists and whether it is a file or folder. */
+static void check_target(ChangeCheck *c, const char *arg, int quoted, const char *verb,
+                         int only_if_exists)
+{
+    glob_t g;
+    int expanded = !quoted && needs_glob(arg) &&
+                   glob(arg, GLOB_NOCHECK | GLOB_TILDE, NULL, &g) == 0;
+    size_t count = expanded ? g.gl_pathc : 1;
+
+    for (size_t k = 0; k < count; k++) {
+        const char *path = expanded ? g.gl_pathv[k] : arg;
+        struct stat st;
+
+        if (lstat(path, &st) != 0) {
+            if (!only_if_exists) {
+                size_t ml = strlen(c->missing);
+                snprintf(c->missing + ml, sizeof(c->missing) - ml, "%s%s", ml ? ", " : "", path);
+            }
+            continue;
+        }
+
+        c->changes = 1;
+        c->existing++;
+        if (c->shown < 10) {
+            size_t rl = strlen(c->report);
+            snprintf(c->report + rl, sizeof(c->report) - rl, "  %s: %s (%s)\n", verb, path,
+                     S_ISDIR(st.st_mode) ? "folder" : "file");
+            c->shown++;
+        }
+    }
+    if (expanded)
+        globfree(&g);
+}
+
+/* Looks at one command of a suggested line: rm, rmdir, unlink, shred,
+ * truncate and mv change files, and so does find with -delete or -exec rm. */
+static void check_command(ChangeCheck *c, char **words, const int *quoted, int nw)
+{
+    if (nw == 0)
+        return;
+    const char *prog = base_name(words[0]);
+
+    if (is_delete_program(words[0])) {
+        c->changes = 1;
+        for (int i = 1; i < nw; i++)
+            if (words[i][0] != '-')
+                check_target(c, words[i], quoted[i], "deletes", 0);
+    } else if (strcmp(prog, "mv") == 0) {
+        int args[MAX_ARGS], na = 0;
+        for (int i = 1; i < nw && na < MAX_ARGS; i++)
+            if (words[i][0] != '-')
+                args[na++] = i;
+        c->changes = 1;
+        for (int k = 0; k + 1 < na; k++)
+            check_target(c, words[args[k]], quoted[args[k]], "moves", 0);
+        if (na >= 2)   /* the destination is replaced if it is an existing file */
+            check_target(c, words[args[na - 1]], quoted[args[na - 1]], "may replace", 1);
+    } else if (strcmp(prog, "find") == 0) {
+        for (int i = 1; i < nw; i++)
+            if (strcmp(words[i], "-delete") == 0 ||
+                (strcmp(words[i], "-exec") == 0 && i + 1 < nw && is_delete_program(words[i + 1]))) {
+                c->changes = 1;
+                c->unknown = 1;
+            }
+    }
+}
+
+/* Splits a suggested line into its commands and checks each one,
+ * plus every "> file" that would overwrite an existing file. */
+static void check_changes(const char *line, ChangeCheck *c)
+{
+    char *tokens[MAX_TOKENS];
+    char *words[MAX_ARGS];
+    int wq[MAX_ARGS], nw = 0;
+
+    memset(c, 0, sizeof(*c));
+    int ntok = tokenize(line, tokens);
+
+    for (int i = 0; i <= ntok; i++) {
+        char *t = i < ntok ? tokens[i] : NULL;
+
+        if (t == NULL || t == OP_PIPE || is_list_op(t)) {
+            check_command(c, words, wq, nw);
+            nw = 0;
+        } else if (t == OP_OUT) {
+            if (i + 1 < ntok) {
+                check_target(c, tokens[i + 1], token_quoted[i + 1], "overwrites", 1);
+                i++;
+            }
+        } else if (t == OP_IN || t == OP_APPEND || t == OP_ERR) {
+            i++;   /* skip the file name: these don't destroy anything */
+        } else if (t != OP_ERR2OUT && nw < MAX_ARGS) {
+            wq[nw] = token_quoted[i];
+            words[nw++] = t;
+        }
+    }
+}
+
+/* ---------- AI context ---------- */
+
+#define AI_CONTEXT_FILES    40   /* file names sent to the model */
+#define AI_CONTEXT_COMMANDS 8    /* recent commands sent to the model */
+
+static int compare_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Describes where the user is, so the model can resolve words like
+ * "this" or "the file you made" instead of guessing:
+ *   - the current folder (getcwd)
+ *   - the files in it, folders marked with / (opendir, readdir, stat)
+ *   - the last few commands from the history */
+static void build_ai_context(char *out, size_t size)
+{
+    char cwd[PATH_MAX];
+    size_t len;
+
+    if (getcwd(cwd, sizeof(cwd)) == NULL)
+        strcpy(cwd, "?");
+    len = (size_t)snprintf(out, size, "Current folder: %s\nFiles here: ", cwd);
+
+    char *names[256];
+    int n = 0, total = 0;
+    DIR *d = opendir(".");
+    if (d != NULL) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.')
+                continue;   /* skip hidden files, . and .. */
+            total++;
+            if (n < 256) {
+                struct stat st;
+                int is_dir = stat(e->d_name, &st) == 0 && S_ISDIR(st.st_mode);
+                names[n] = malloc(strlen(e->d_name) + 2);
+                if (names[n] == NULL)
+                    break;
+                sprintf(names[n], "%s%s", e->d_name, is_dir ? "/" : "");
+                n++;
+            }
+        }
+        closedir(d);
+    }
+    qsort(names, (size_t)n, sizeof(char *), compare_names);
+
+    if (n == 0 && len < size)
+        len += (size_t)snprintf(out + len, size - len, "(none)");
+    for (int i = 0; i < n; i++) {
+        if (i < AI_CONTEXT_FILES && len < size)
+            len += (size_t)snprintf(out + len, size - len, "%s%s", i ? ", " : "", names[i]);
+        free(names[i]);
+    }
+    if (total > AI_CONTEXT_FILES && len < size)
+        len += (size_t)snprintf(out + len, size - len, ", and %d more", total - AI_CONTEXT_FILES);
+    if (len < size)
+        len += (size_t)snprintf(out + len, size - len, "\n");
+
+    /* the newest history entry is the current ai: request itself, so skip it */
+    int end = history_count - 1;
+    int start = end - AI_CONTEXT_COMMANDS < 0 ? 0 : end - AI_CONTEXT_COMMANDS;
+    if (end > start && len < size)
+        len += (size_t)snprintf(out + len, size - len, "Recent commands, oldest first:\n");
+    for (int i = start; i < end && len < size; i++)
+        len += (size_t)snprintf(out + len, size - len, "- %s\n", history[i]);
+}
+
 /* Sends the request to Ollama. Returns 0 and fills reply on success. */
 static int ai_ask_model(const char *request, char *reply, size_t reply_size)
 {
@@ -1320,8 +1615,8 @@ static int ai_ask_model(const char *request, char *reply, size_t reply_size)
     if (model == NULL || *model == '\0')
         model = AI_DEFAULT_MODEL;
 
-    static char body[16384];
-    char esc[2048], url[512];
+    static char body[32768], esc[16384], message[8192];
+    char context[6144], url[512];
     size_t len = 0;
 
     /* Build a chat: system rules, example turns, then the real request.
@@ -1329,7 +1624,7 @@ static int ai_ask_model(const char *request, char *reply, size_t reply_size)
      * a short context window, and unload after 2 idle minutes. */
     len += (size_t)snprintf(body + len, sizeof(body) - len,
              "{\"model\":\"%s\",\"stream\":false,\"keep_alive\":\"2m\","
-             "\"options\":{\"temperature\":0,\"num_ctx\":1024,\"num_predict\":80},"
+             "\"options\":{\"temperature\":0,\"num_ctx\":2048,\"num_predict\":120},"
              "\"messages\":[", model);
 
     json_escape(AI_SYSTEM, esc, sizeof(esc));
@@ -1343,7 +1638,10 @@ static int ai_ask_model(const char *request, char *reply, size_t reply_size)
                  AI_EXAMPLES[i][0], AI_EXAMPLES[i][1]);
     }
 
-    json_escape(request, esc, sizeof(esc));
+    /* the real request, with the context in front of it */
+    build_ai_context(context, sizeof(context));
+    snprintf(message, sizeof(message), "Context:\n%s\nRequest: %s", context, request);
+    json_escape(message, esc, sizeof(esc));
     len += (size_t)snprintf(body + len, sizeof(body) - len,
              ",{\"role\":\"user\",\"content\":\"%s\"}]}", esc);
 
@@ -1402,7 +1700,7 @@ static int ai_ask_model(const char *request, char *reply, size_t reply_size)
 /* Handles "ai: <request>": ask, clean, check, confirm, then run. */
 static void ai_handle(const char *request)
 {
-    char raw[2048], cmd[MAX_LINE], answer[16];
+    char raw[2048], cmd[MAX_LINE], answer[32];
 
     while (isspace((unsigned char)*request))
         request++;
@@ -1428,7 +1726,28 @@ static void ai_handle(const char *request)
         return;
     }
 
-    printf("Run it? [y/N] ");
+    /* a command that deletes, moves or overwrites needs a stronger "yes" */
+    ChangeCheck check;
+    check_changes(cmd, &check);
+
+    if (check.changes && check.existing == 0 && !check.unknown) {
+        printf("Nothing to change: %s not found. Nothing was run.\n",
+               check.missing[0] ? check.missing : "the files it names were");
+        return;
+    }
+
+    if (check.changes) {
+        printf("Warning: this permanently changes files:\n%s", check.report);
+        if (check.existing > check.shown)
+            printf("  ... and %d more\n", check.existing - check.shown);
+        if (check.unknown)
+            printf("  and any files that find matches\n");
+        if (check.missing[0])
+            printf("  (not found, so not affected: %s)\n", check.missing);
+        printf("Type yes to run it: ");
+    } else {
+        printf("Run it? [y/N] ");
+    }
     fflush(stdout);
 
     got_sigint = 0;
@@ -1439,7 +1758,10 @@ static void ai_handle(const char *request)
         printf("Cancelled.\n");
         return;
     }
-    if (answer[0] != 'y' && answer[0] != 'Y') {
+    answer[strcspn(answer, "\r\n")] = '\0';
+    int approved = check.changes ? strcmp(answer, "yes") == 0
+                                 : (answer[0] == 'y' || answer[0] == 'Y');
+    if (!approved) {
         printf("Cancelled.\n");
         return;
     }
